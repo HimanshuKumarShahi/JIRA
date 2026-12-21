@@ -11,11 +11,60 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-jobs:
-  ci:
-    name: Build, Migrate & Quality Checks
-    runs-on: ubuntu-latest
+env:
+  NODE_VERSION: "24"
 
+jobs:
+  lint-job:
+    name: Lint Job Testing.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Node.js Setup
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Installing dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Generate Prisma Client (for import resolution)
+        run: npx prisma generate --config prisma7.config.ts
+
+      - name: Run ESLint
+        run: npm run lint
+
+  typecheck:
+    name: Checking TypeScript
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Node.js Setup
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Installing dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Generate Prisma Client
+        run: npx prisma generate --config prisma7.config.ts
+
+      - name: Generate Next.js route types
+        run: npx next typegen
+
+      - name: TypeScript type check
+        run: npx tsc --noEmit
+
+  DataBase-migrate:
+    name: Prisma Validate & Migrate
+    runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:16-alpine
@@ -30,82 +79,52 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-
     env:
       DATABASE_URL: postgresql://postgres@localhost:5432/jira_ci?schema=public
-      BETTER_AUTH_URL: http://localhost:3000
-
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Node.js Setup
+        uses: actions/setup-node@v6
         with:
-          node-version: "22"
+          node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
 
-      - name: Generate ephemeral CI auth secret
-        run: |
-          echo "BETTER_AUTH_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+      - name: Installing dependencies
+        run: npm ci --legacy-peer-deps
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Generate Prisma Client
-        run: npx prisma generate --config prisma7.config.ts
+      - name: Validate Prisma schema
+        run: npx prisma validate --config prisma7.config.ts
 
       - name: Apply Prisma migrations
         run: npx prisma migrate deploy --config prisma7.config.ts
 
-      - name: Verify Prisma schema formatting
-        run: npx prisma validate --config prisma7.config.ts
+  build:
+    name: Production Build
+    runs-on: ubuntu-latest
+    needs: [lint-job, typecheck, DataBase-migrate]
+    env:
+      DATABASE_URL: postgresql://postgres@localhost:5432/jira_ci?schema=public
+      BETTER_AUTH_URL: http://localhost:3000
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
 
-      - name: Generate Next.js route types
-        run: npx next typegen
+      - name: Node.js Setup
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
 
-      - name: TypeScript type check
-        run: npx tsc --noEmit
+      - name: Generate ephemeral CI auth secret
+        run: echo "BETTER_AUTH_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
 
-      - name: Run ESLint
-        run: npm run lint
+      - name: Installing dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Generate Prisma Client
+        run: npx prisma generate --config prisma7.config.ts
 
       - name: Build production bundle
         run: npm run build
-
-  # deploy:
-  #   name: Deploy to Vercel (Production)
-  #   needs: ci
-  #   if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && vars.ENABLE_VERCEL_DEPLOY == 'true'
-  #   runs-on: ubuntu-latest
-
-  #   steps:
-  #     - name: Checkout repository
-  #       uses: actions/checkout@v4
-
-  #     - name: Setup Node.js
-  #       uses: actions/setup-node@v4
-  #       with:
-  #         node-version: "22"
-  #         cache: "npm"
-
-  #     - name: Install Vercel CLI
-  #       run: npm install -g vercel@latest
-
-  #     - name: Pull Vercel Environment
-  #       run: vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
-  #       env:
-  #         VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-  #         VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-
-  #     - name: Build Project Artifacts
-  #       run: vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
-  #       env:
-  #         VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-  #         VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-
-  #     - name: Deploy Prebuilt Artifacts
-  #       run: vercel deploy --prebuilt --prod --token=${{ secrets.VERCEL_TOKEN }}
-  #       env:
-  #         VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-  #         VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
